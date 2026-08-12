@@ -1,0 +1,19 @@
+[package]
+name = "okiba"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89.0"
+description = "Okiba (置き場) — the place where a program puts things. XDG config/state/data/cache tiers resolved correctly once, with the rule everyone forgets: a relative XDG_* override is invalid and is IGNORED, never resolved against the cwd. No arm ever yields a relative path."
+homepage = "https://github.com/pleme-io/okiba"
+repository = "https://github.com/pleme-io/okiba"
+readme = "README.md"
+license = "MIT"
+categories = ["filesystem", "config"]
+keywords = ["xdg", "basedir", "config", "state", "paths"]
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[dependencies]
