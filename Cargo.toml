@@ -1,6 +1,6 @@
 [package]
 name = "okiba"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2024"
 rust-version = "1.89.0"
 description = "Okiba (置き場) — the place where a program puts things. XDG config/state/data/cache tiers resolved correctly once, with the rule everyone forgets: a relative XDG_* override is invalid and is IGNORED, never resolved against the cwd. No arm ever yields a relative path."
