@@ -325,8 +325,10 @@ impl std::error::Error for Missing {}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Okiba {
     app: String,
-    home: Option<PathBuf>,
-    overrides: [Option<PathBuf>; 5],
+    /// Absolute or absent — never a relative path, enforced by the field type
+    /// rather than by whichever constructor happened to run.
+    home: Option<AbsPath>,
+    overrides: [Option<AbsPath>; 5],
 }
 
 impl Okiba {
@@ -335,7 +337,7 @@ impl Okiba {
     pub fn for_app(app: impl Into<String>) -> Self {
         Self {
             app: app.into(),
-            home: std::env::var_os("HOME").map(PathBuf::from).filter(|p| p.is_absolute()),
+            home: accept_os(std::env::var_os("HOME")),
             overrides: [
                 read_override(Tier::Config),
                 read_override(Tier::State),
@@ -357,18 +359,9 @@ impl Okiba {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let accept = |v: Option<String>| -> Option<PathBuf> {
-            let p = PathBuf::from(v?);
-            // THE RULE. A relative override is invalid per the spec and is
-            // IGNORED, not resolved — resolving it against the cwd is what
-            // every hand-rolled version does and is the bug this crate exists
-            // to remove.
-            if p.is_absolute() && !p.as_os_str().is_empty() {
-                Some(p)
-            } else {
-                None
-            }
-        };
+        // Delegates to `accept_os` — the ONE definition of the rule — so this
+        // testable seam and the production `for_app` path cannot drift.
+        let accept = |v: Option<String>| -> Option<AbsPath> { accept_os(v.map(Into::into)) };
         Self {
             app: app.into(),
             home: accept(lookup("HOME")),
@@ -440,14 +433,16 @@ impl Okiba {
         // `accept` reject a non-absolute override, and `home` is filtered at
         // construction. Wrapping them in AbsPath adds no new check; it stops
         // the check that already happened from being forgotten by the caller.
+        // Both fields are already `AbsPath`, so there is nothing left to check
+        // here — the invariant was established at construction, once.
         if let Some(over) = self.overrides[tier as usize].as_ref() {
-            return AbsPath::new(over.clone()).map_err(|_| Missing::NoHome { tier });
+            return Ok(over.clone());
         }
         let relative = tier
             .home_relative_default()
             .ok_or(Missing::NoSpecDefault { tier })?;
         let home = self.home.as_ref().ok_or(Missing::NoHome { tier })?;
-        AbsPath::new(home.join(relative)).map_err(|_| Missing::NoHome { tier })
+        Ok(home.join(relative))
     }
 
     /// The application this resolves for.
@@ -457,10 +452,25 @@ impl Okiba {
     }
 }
 
-fn read_override(tier: Tier) -> Option<PathBuf> {
-    let raw = std::env::var_os(tier.env_var())?;
-    let p = PathBuf::from(raw);
-    if p.is_absolute() { Some(p) } else { None }
+/// THE RULE, in the only place it is written.
+///
+/// It used to live in FOUR: `for_app`'s `$HOME` read, `read_override`, the
+/// `accept` closure in `from_env`, and `AbsPath::new`. Four hand-written copies
+/// of one predicate, inside the crate that exists so the fleet stops
+/// hand-writing that predicate. They agreed only by luck — two checked
+/// `is_absolute() && !is_empty()` and two only `is_absolute()`, which happen to
+/// coincide because `PathBuf::from("").is_absolute()` is false.
+///
+/// Everything now goes through [`AbsPath::new`], so the rule has exactly one
+/// definition and the production path is the SAME code the tests drive. That
+/// gap was real: the tests exercised `from_env`'s closure while `for_app` ran a
+/// separately-written twin that no test touched with a hostile value.
+fn accept_os(raw: Option<std::ffi::OsString>) -> Option<AbsPath> {
+    AbsPath::new(PathBuf::from(raw?)).ok()
+}
+
+fn read_override(tier: Tier) -> Option<AbsPath> {
+    accept_os(std::env::var_os(tier.env_var()))
 }
 
 #[cfg(test)]
@@ -589,6 +599,46 @@ mod tests {
         assert!(msg.contains("XDG_STATE_HOME"), "{msg}");
         assert!(msg.contains("$HOME is unset"), "{msg}");
         assert!(msg.contains("relative"), "the refusal states the rule: {msg}");
+    }
+
+    /// THE RULE, tested where it is now defined — which is the point of
+    /// collapsing it.
+    ///
+    /// This previously could not be tested once: `from_env`'s closure and
+    /// `for_app`'s `read_override` were separate implementations, the tests
+    /// drove the former, and the latter — the one PRODUCTION runs — was never
+    /// exercised with a hostile value. Both now call `accept_os`, so this
+    /// covers both by construction rather than by a second test that could
+    /// drift from the first.
+    #[test]
+    fn accept_os_is_the_single_definition_of_the_rule() {
+        for bad in ["", ".", "..", "rel/x", "./x"] {
+            assert!(
+                accept_os(Some(bad.into())).is_none(),
+                "{bad:?} must be rejected by the one definition"
+            );
+        }
+        assert_eq!(
+            accept_os(Some("/run/user/1000".into())).map(AbsPath::into_path_buf),
+            Some(PathBuf::from("/run/user/1000"))
+        );
+        assert!(accept_os(None).is_none());
+    }
+
+    /// The production constructor really does route through it — a compile-time
+    /// fact now (the field is `Option<AbsPath>`, so nothing else can get in),
+    /// pinned here so a future refactor that reintroduces a hand-rolled check
+    /// has to delete this test to do it.
+    #[test]
+    fn for_app_carries_the_invariant_in_its_fields() {
+        let places = Okiba::for_app("probe");
+        // Whatever this machine's environment is, every resolvable tier is
+        // absolute — there is no arm that can produce anything else.
+        for tier in Tier::ALL {
+            if let Ok(base) = places.base(tier) {
+                assert!(base.is_absolute(), "{tier:?} -> {base:?}");
+            }
+        }
     }
 
     // ── AbsPath: the type the resolver's guarantee now survives in ──────
