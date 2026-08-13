@@ -151,6 +151,123 @@ impl Tier {
     }
 }
 
+/// A path that is **absolute**, enforced by construction.
+///
+/// This type exists because a resolver with an enforced invariant is not the
+/// same thing as a type. okiba filtered `is_absolute` internally and then
+/// returned a bare `PathBuf`, so the guarantee died at the `return` statement
+/// and nothing downstream could distinguish an okiba path from
+/// `PathBuf::from(env_var)`. That is why the fleet fixed the same
+/// relative-path bug six times in six places instead of once — every fix was
+/// an act of remembering rather than something the compiler enforced.
+///
+/// There is deliberately **no** `From<PathBuf>` and no public field. The only
+/// way in is [`AbsPath::new`], which rejects a relative path, or a method on
+/// an `AbsPath` you already hold. A function taking `&AbsPath` therefore
+/// cannot be handed a cwd-relative path at all.
+///
+/// # The honest limit
+///
+/// This is **parse-time-rejected**, not truly-unrepresentable. `std::fs` and
+/// `std::os::unix::net` still take `AsRef<Path>`, so nothing stops a caller
+/// bypassing this type entirely. The type closes the class only where the
+/// SINK asks for it — which is why the load-bearing follow-up is changing
+/// bind/open/create wrappers to demand `&AbsPath`, not merely offering it.
+///
+/// # `join` and absolute leaves
+///
+/// [`AbsPath::join`] preserves absoluteness, but note `Path::join`'s own rule:
+/// joining an ABSOLUTE leaf replaces the base rather than extending it, so
+/// `AbsPath::new("/a")?.join("/b")` is `/b`. The invariant still holds — the
+/// result is absolute — but it is not a containment guarantee. This type says
+/// "absolute", never "inside".
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct AbsPath(PathBuf);
+
+/// A path was offered where an absolute one was required.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Relative(PathBuf);
+
+impl Relative {
+    /// The offending path, for a message.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for Relative {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} is not absolute; a relative path here would resolve against the \
+             current working directory, which is what this type exists to prevent",
+            self.0.display()
+        )
+    }
+}
+
+impl std::error::Error for Relative {}
+
+impl AbsPath {
+    /// The only way to construct one from an untrusted path.
+    ///
+    /// # Errors
+    ///
+    /// [`Relative`] if the path is relative or empty.
+    pub fn new(p: impl Into<PathBuf>) -> Result<Self, Relative> {
+        let p = p.into();
+        if p.is_absolute() && !p.as_os_str().is_empty() {
+            Ok(Self(p))
+        } else {
+            Err(Relative(p))
+        }
+    }
+
+    /// Extend the path. The result is absolute because the receiver is.
+    ///
+    /// See the type docs on absolute leaves: this preserves absoluteness, not
+    /// containment.
+    #[must_use]
+    pub fn join(&self, leaf: impl AsRef<Path>) -> Self {
+        Self(self.0.join(leaf))
+    }
+
+    /// Borrow as a plain path, for the many APIs that take `AsRef<Path>`.
+    #[must_use]
+    pub fn as_path(&self) -> &Path {
+        &self.0
+    }
+
+    /// Give up the guarantee explicitly.
+    ///
+    /// Named so that dropping the invariant is visible at the call site rather
+    /// than implicit in a coercion.
+    #[must_use]
+    pub fn into_path_buf(self) -> PathBuf {
+        self.0
+    }
+}
+
+impl std::ops::Deref for AbsPath {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl AsRef<Path> for AbsPath {
+    fn as_ref(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl std::fmt::Display for AbsPath {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0.display())
+    }
+}
+
 /// Why a tier could not be resolved.
 ///
 /// Typed rather than a `String` so a caller can tell "this machine has no home
@@ -271,7 +388,7 @@ impl Okiba {
     ///
     /// [`Missing::NoHome`] when the tier's variable is unusable and there is no
     /// `$HOME` to fall back to. Never a relative path.
-    pub fn dir(&self, tier: Tier) -> Result<PathBuf, Missing> {
+    pub fn dir(&self, tier: Tier) -> Result<AbsPath, Missing> {
         let base = self.base(tier)?;
         Ok(base.join(&self.app))
     }
@@ -284,12 +401,23 @@ impl Okiba {
     /// to a temporary directory, which is absolute, so the crate's one
     /// invariant still holds.
     #[must_use]
-    pub fn path(&self, tier: Tier, leaf: impl AsRef<Path>) -> PathBuf {
+    pub fn path(&self, tier: Tier, leaf: impl AsRef<Path>) -> AbsPath {
         self.try_path(tier, leaf.as_ref()).unwrap_or_else(|_| {
-            // Absolute by construction on every platform std supports. A
-            // homeless environment is a container with no passwd entry, and
-            // losing a cache there beats writing into the cwd.
-            std::env::temp_dir().join(&self.app).join(leaf.as_ref())
+            // A homeless environment is a container with no passwd entry, and
+            // losing a cache there beats writing into the cwd. temp_dir is
+            // absolute on every platform std supports — but this goes through
+            // AbsPath::new rather than asserting it, so the one place the
+            // crate could still manufacture a relative path is checked.
+            //
+            // The expect is genuinely unreachable: a relative TMPDIR makes
+            // temp_dir fall back to /tmp, and Windows resolves to a system
+            // path. If it ever fires, a panic beats silently handing back a
+            // cwd-relative path, which is the entire failure this crate exists
+            // to prevent.
+            AbsPath::new(std::env::temp_dir())
+                .expect("std::env::temp_dir is absolute on every supported platform")
+                .join(&self.app)
+                .join(leaf.as_ref())
         })
     }
 
@@ -298,7 +426,7 @@ impl Okiba {
     /// # Errors
     ///
     /// As [`Self::dir`].
-    pub fn try_path(&self, tier: Tier, leaf: impl AsRef<Path>) -> Result<PathBuf, Missing> {
+    pub fn try_path(&self, tier: Tier, leaf: impl AsRef<Path>) -> Result<AbsPath, Missing> {
         Ok(self.dir(tier)?.join(leaf.as_ref()))
     }
 
@@ -307,15 +435,19 @@ impl Okiba {
     /// # Errors
     ///
     /// As [`Self::dir`].
-    pub fn base(&self, tier: Tier) -> Result<PathBuf, Missing> {
+    pub fn base(&self, tier: Tier) -> Result<AbsPath, Missing> {
+        // Both arms were ALREADY absolute-filtered — `read_override` /
+        // `accept` reject a non-absolute override, and `home` is filtered at
+        // construction. Wrapping them in AbsPath adds no new check; it stops
+        // the check that already happened from being forgotten by the caller.
         if let Some(over) = self.overrides[tier as usize].as_ref() {
-            return Ok(over.clone());
+            return AbsPath::new(over.clone()).map_err(|_| Missing::NoHome { tier });
         }
         let relative = tier
             .home_relative_default()
             .ok_or(Missing::NoSpecDefault { tier })?;
         let home = self.home.as_ref().ok_or(Missing::NoHome { tier })?;
-        Ok(home.join(relative))
+        AbsPath::new(home.join(relative)).map_err(|_| Missing::NoHome { tier })
     }
 
     /// The application this resolves for.
@@ -355,8 +487,8 @@ mod tests {
             env(&[("HOME", "/home/op"), ("XDG_STATE_HOME", "relative/state")]),
         );
         assert_eq!(
-            o.dir(Tier::State).expect("home is present"),
-            PathBuf::from("/home/op/.local/state/banken"),
+            o.dir(Tier::State).expect("home is present").as_path(),
+            Path::new("/home/op/.local/state/banken"),
             "a relative override must fall through to the $HOME default",
         );
     }
@@ -370,8 +502,8 @@ mod tests {
             env(&[("HOME", "/home/op"), ("XDG_STATE_HOME", "/var/lib/x")]),
         );
         assert_eq!(
-            o.dir(Tier::State).expect("override"),
-            PathBuf::from("/var/lib/x/banken"),
+            o.dir(Tier::State).expect("override").as_path(),
+            Path::new("/var/lib/x/banken"),
         );
     }
 
@@ -424,8 +556,8 @@ mod tests {
             env(&[("HOME", "/home/op"), ("XDG_DATA_HOME", "")]),
         );
         assert_eq!(
-            o.dir(Tier::Data).expect("home"),
-            PathBuf::from("/home/op/.local/share/app"),
+            o.dir(Tier::Data).expect("home").as_path(),
+            Path::new("/home/op/.local/share/app"),
         );
     }
 
@@ -435,10 +567,14 @@ mod tests {
     #[test]
     fn the_defaults_are_the_specs() {
         let o = Okiba::from_env("app", env(&[("HOME", "/h")]));
-        assert_eq!(o.base(Tier::Config).unwrap(), PathBuf::from("/h/.config"));
-        assert_eq!(o.base(Tier::State).unwrap(), PathBuf::from("/h/.local/state"));
-        assert_eq!(o.base(Tier::Data).unwrap(), PathBuf::from("/h/.local/share"));
-        assert_eq!(o.base(Tier::Cache).unwrap(), PathBuf::from("/h/.cache"));
+        assert_eq!(o.base(Tier::Config).unwrap().as_path(),
+            Path::new("/h/.config"));
+        assert_eq!(o.base(Tier::State).unwrap().as_path(),
+            Path::new("/h/.local/state"));
+        assert_eq!(o.base(Tier::Data).unwrap().as_path(),
+            Path::new("/h/.local/share"));
+        assert_eq!(o.base(Tier::Cache).unwrap().as_path(),
+            Path::new("/h/.cache"));
         assert_ne!(o.base(Tier::State).unwrap(), o.base(Tier::Data).unwrap());
     }
 
@@ -455,8 +591,61 @@ mod tests {
         assert!(msg.contains("relative"), "the refusal states the rule: {msg}");
     }
 
-    /// Each tier maps to its own variable and its own default — an exhaustive
-    /// check, so a fifth tier cannot be added without deciding both.
+    // ── AbsPath: the type the resolver's guarantee now survives in ──────
+
+    /// The only door in rejects everything cwd-relative.
+    #[test]
+    fn abspath_new_rejects_every_relative_shape() {
+        for bad in ["", ".", "..", "rel/x", "./x", "x"] {
+            assert!(
+                AbsPath::new(bad).is_err(),
+                "{bad:?} must not be constructible as an AbsPath"
+            );
+        }
+    }
+
+    #[test]
+    fn abspath_new_accepts_absolute() {
+        let a = AbsPath::new("/run/user/1000").expect("absolute");
+        assert_eq!(a.as_path(), Path::new("/run/user/1000"));
+        assert!(a.is_absolute(), "Deref reaches Path::is_absolute");
+    }
+
+    /// Extending preserves the invariant, which is what makes the type usable
+    /// rather than something callers immediately unwrap.
+    #[test]
+    fn abspath_join_preserves_absoluteness() {
+        let a = AbsPath::new("/var/lib").unwrap().join("app").join("x.sock");
+        assert!(a.is_absolute());
+        assert_eq!(a.as_path(), Path::new("/var/lib/app/x.sock"));
+    }
+
+    /// The documented surprise, pinned so nobody later reads the type as a
+    /// containment guarantee: `Path::join` with an ABSOLUTE leaf REPLACES the
+    /// base. The result is still absolute — the invariant holds — but it is
+    /// not "inside" the receiver. This type says absolute, never inside.
+    #[test]
+    fn abspath_join_with_an_absolute_leaf_replaces_and_stays_absolute() {
+        let a = AbsPath::new("/var/lib/app").unwrap().join("/etc/passwd");
+        assert_eq!(a.as_path(), Path::new("/etc/passwd"));
+        assert!(a.is_absolute(), "the invariant is absoluteness, not containment");
+    }
+
+    /// Every resolver hands back the TYPE, so the check cannot be forgotten by
+    /// a caller the way it could when they all returned a bare `PathBuf`. This
+    /// is the whole reason the crate changed shape.
+    #[test]
+    fn every_resolver_returns_the_type_and_it_is_absolute() {
+        let o = Okiba::from_env("app", env(&[("HOME", "/h")]));
+        assert!(o.base(Tier::Config).unwrap().is_absolute());
+        assert!(o.dir(Tier::Config).unwrap().is_absolute());
+        assert!(o.try_path(Tier::Config, "c.yaml").unwrap().is_absolute());
+        assert!(o.path(Tier::Config, "c.yaml").is_absolute());
+        // and the infallible one stays absolute with NO home at all
+        let homeless = Okiba::from_env("app", |_| None);
+        assert!(homeless.path(Tier::Cache, "x").is_absolute());
+    }
+
     /// The bug this tier exists for, in the exact form two fleet programs had
     /// it. `XDG_RUNTIME_DIR=""` joined blindly yields `"tobira.sock"` — a
     /// socket in whatever directory the process happened to start in, so two
@@ -496,8 +685,8 @@ mod tests {
             _ => None,
         });
         assert_eq!(
-            places.dir(Tier::Runtime).unwrap(),
-            PathBuf::from("/run/user/1000/tobira")
+            places.dir(Tier::Runtime).unwrap().as_path(),
+            Path::new("/run/user/1000/tobira")
         );
     }
 
@@ -526,6 +715,8 @@ mod tests {
         }
     }
 
+    /// Each tier maps to its own variable and its own default — an exhaustive
+    /// check, so a fifth tier cannot be added without deciding both.
     #[test]
     fn every_tier_names_a_distinct_variable_and_default() {
         for (i, a) in Tier::ALL.iter().enumerate() {
@@ -561,6 +752,7 @@ mod tests {
     #[test]
     fn resolution_is_driven_entirely_by_the_injected_lookup() {
         let o = Okiba::from_env("app", env(&[("HOME", "/injected")]));
-        assert_eq!(o.base(Tier::Cache).unwrap(), PathBuf::from("/injected/.cache"));
+        assert_eq!(o.base(Tier::Cache).unwrap().as_path(),
+            Path::new("/injected/.cache"));
     }
 }
