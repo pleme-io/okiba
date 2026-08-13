@@ -1,12 +1,12 @@
 {
   "schema_version": 2,
-  "cargo_lock_sha256": "13ae9dc863830ef2631fdfd2bedae44b583496a1ba11767004f4c3d983f307e8",
+  "cargo_lock_sha256": "66caaecb4f537f242af05e2ef95ca40c3c27fced2656620831bf5e35af947c61",
   "manifest_sha256": {
-    "Cargo.toml": "d2eb8f2cba217be6f3156fe4f699dc174eb92f9a17c6db15c3fa04f45370b696"
+    "Cargo.toml": "d92b97787482bb64ee6faf263621ff581e1bc79d8ce2ae657ed5ac718b8e128b"
   },
   "target_resolves": {
     "base": {
-      "okiba-0.3.0": {
+      "okiba-0.3.1": {
         "runtime_dependencies": [],
         "build_dependencies": [],
         "features": []
@@ -34,7 +34,7 @@
     }
   },
   "per_crate": {
-    "okiba-0.3.0": {
+    "okiba-0.3.1": {
       "edition": "2024",
       "lib_target": {
         "name": "okiba",
