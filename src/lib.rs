@@ -83,11 +83,29 @@ pub enum Tier {
     /// ledger there means losing it is *correct behaviour* by somebody else's
     /// tool.
     Cache,
+    /// A place for sockets, pidfiles and other things that must NOT survive
+    /// the login session. `$XDG_RUNTIME_DIR`.
+    ///
+    /// **This tier has no default, and that is the spec, not an omission.**
+    /// The other four name a `$HOME`-relative fallback; the runtime dir does
+    /// not, because its guarantees (owned by the user, mode 0700, removed when
+    /// the session ends) are ones no home-relative directory provides. The
+    /// spec's instruction when the variable is unset is to use "a replacement
+    /// directory with similar capabilities" and warn — a judgement only the
+    /// consuming program can make. So [`Okiba::base`] returns
+    /// [`Missing::NoSpecDefault`] here rather than inventing one, and each
+    /// consumer keeps its own documented fallback.
+    ///
+    /// What this tier DOES give you is the half every hand-rolled version gets
+    /// wrong: a relative or empty `$XDG_RUNTIME_DIR` is ignored, not joined.
+    /// `XDG_RUNTIME_DIR=""` used to put a socket in the current directory.
+    Runtime,
 }
 
 impl Tier {
     /// Every tier, for a catalog or an exhaustive sweep.
-    pub const ALL: [Self; 4] = [Self::Config, Self::State, Self::Data, Self::Cache];
+    pub const ALL: [Self; 5] =
+        [Self::Config, Self::State, Self::Data, Self::Cache, Self::Runtime];
 
     /// The environment variable that overrides this tier.
     #[must_use]
@@ -97,18 +115,26 @@ impl Tier {
             Self::State => "XDG_STATE_HOME",
             Self::Data => "XDG_DATA_HOME",
             Self::Cache => "XDG_CACHE_HOME",
+            Self::Runtime => "XDG_RUNTIME_DIR",
         }
     }
 
     /// The path under `$HOME` used when the variable is unset, empty, or
-    /// rejected.
+    /// rejected — `None` for a tier the spec gives no default for.
+    ///
+    /// Only [`Tier::Runtime`] returns `None`. Returning `Option` rather than
+    /// picking `.cache` for it is deliberate: a home-relative directory does
+    /// not have the runtime dir's lifetime or permission guarantees, so
+    /// naming one here would be this crate quietly asserting something the
+    /// spec declines to.
     #[must_use]
-    pub fn home_relative_default(self) -> &'static str {
+    pub fn home_relative_default(self) -> Option<&'static str> {
         match self {
-            Self::Config => ".config",
-            Self::State => ".local/state",
-            Self::Data => ".local/share",
-            Self::Cache => ".cache",
+            Self::Config => Some(".config"),
+            Self::State => Some(".local/state"),
+            Self::Data => Some(".local/share"),
+            Self::Cache => Some(".cache"),
+            Self::Runtime => None,
         }
     }
 
@@ -120,6 +146,7 @@ impl Tier {
             Self::State => "state",
             Self::Data => "data",
             Self::Cache => "cache",
+            Self::Runtime => "runtime",
         }
     }
 }
@@ -130,11 +157,23 @@ impl Tier {
 /// directory" (unusual, worth reporting loudly) from "your override was
 /// nonsense" (the operator's to fix), and so neither is silently turned into a
 /// relative path.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Missing {
     /// No `$HOME`, and the tier's variable was unset, empty or rejected — so
     /// there is no base to fall back to.
     NoHome {
+        /// The tier that could not be resolved.
+        tier: Tier,
+    },
+    /// The tier's variable was unset, empty or rejected, and the spec defines
+    /// no fallback for it — currently only [`Tier::Runtime`].
+    ///
+    /// Distinct from [`Self::NoHome`] because it is not a broken machine and
+    /// not a broken override: it is the normal state on any system without a
+    /// session manager, and the caller is expected to supply its own
+    /// replacement directory rather than treat it as an error.
+    NoSpecDefault {
         /// The tier that could not be resolved.
         tier: Tier,
     },
@@ -151,6 +190,14 @@ impl std::fmt::Display for Missing {
                 tier.token(),
                 tier.env_var(),
             ),
+            Self::NoSpecDefault { tier } => write!(
+                f,
+                "${} is unset, empty or not absolute, and the {} tier has no \
+                 default the spec would let okiba invent — supply a \
+                 replacement directory with similar capabilities",
+                tier.env_var(),
+                tier.token(),
+            ),
         }
     }
 }
@@ -162,7 +209,7 @@ impl std::error::Error for Missing {}
 pub struct Okiba {
     app: String,
     home: Option<PathBuf>,
-    overrides: [Option<PathBuf>; 4],
+    overrides: [Option<PathBuf>; 5],
 }
 
 impl Okiba {
@@ -177,6 +224,7 @@ impl Okiba {
                 read_override(Tier::State),
                 read_override(Tier::Data),
                 read_override(Tier::Cache),
+                read_override(Tier::Runtime),
             ],
         }
     }
@@ -212,6 +260,7 @@ impl Okiba {
                 accept(lookup(Tier::State.env_var())),
                 accept(lookup(Tier::Data.env_var())),
                 accept(lookup(Tier::Cache.env_var())),
+                accept(lookup(Tier::Runtime.env_var())),
             ],
         }
     }
@@ -262,8 +311,11 @@ impl Okiba {
         if let Some(over) = self.overrides[tier as usize].as_ref() {
             return Ok(over.clone());
         }
+        let relative = tier
+            .home_relative_default()
+            .ok_or(Missing::NoSpecDefault { tier })?;
         let home = self.home.as_ref().ok_or(Missing::NoHome { tier })?;
-        Ok(home.join(tier.home_relative_default()))
+        Ok(home.join(relative))
     }
 
     /// The application this resolves for.
@@ -405,6 +457,75 @@ mod tests {
 
     /// Each tier maps to its own variable and its own default — an exhaustive
     /// check, so a fifth tier cannot be added without deciding both.
+    /// The bug this tier exists for, in the exact form two fleet programs had
+    /// it. `XDG_RUNTIME_DIR=""` joined blindly yields `"tobira.sock"` — a
+    /// socket in whatever directory the process happened to start in, so two
+    /// instances launched from different places never find each other.
+    #[test]
+    fn an_empty_runtime_dir_is_ignored_not_joined() {
+        let places = Okiba::from_env("tobira", |k| match k {
+            "XDG_RUNTIME_DIR" => Some(String::new()),
+            "HOME" => Some("/home/op".into()),
+            _ => None,
+        });
+        // Rejected, so there is no override and no spec default to fall back
+        // to — the caller is told, rather than handed a cwd-relative path.
+        assert_eq!(
+            places.base(Tier::Runtime),
+            Err(Missing::NoSpecDefault { tier: Tier::Runtime })
+        );
+    }
+
+    /// A relative override is equally invalid and equally ignored — resolving
+    /// it against the cwd is what every hand-rolled version does.
+    #[test]
+    fn a_relative_runtime_dir_is_ignored() {
+        let places = Okiba::from_env("tobira", |k| match k {
+            "XDG_RUNTIME_DIR" => Some("run/user/1000".into()),
+            "HOME" => Some("/home/op".into()),
+            _ => None,
+        });
+        assert!(places.base(Tier::Runtime).is_err());
+    }
+
+    /// An absolute override is honoured, which is the whole point of setting it.
+    #[test]
+    fn an_absolute_runtime_dir_is_used() {
+        let places = Okiba::from_env("tobira", |k| match k {
+            "XDG_RUNTIME_DIR" => Some("/run/user/1000".into()),
+            _ => None,
+        });
+        assert_eq!(
+            places.dir(Tier::Runtime).unwrap(),
+            PathBuf::from("/run/user/1000/tobira")
+        );
+    }
+
+    /// Runtime must NOT silently borrow a home-relative default the way the
+    /// other four do. `~/.cache` has neither the 0700 guarantee nor the
+    /// session lifetime, so inventing it here would be okiba asserting
+    /// something the spec declines to — and the caller would never know.
+    #[test]
+    fn runtime_never_falls_back_to_home_unlike_every_other_tier() {
+        let homed = Okiba::from_env("tobira", |k| match k {
+            "HOME" => Some("/home/op".into()),
+            _ => None,
+        });
+        for tier in Tier::ALL {
+            match tier {
+                Tier::Runtime => assert_eq!(
+                    homed.base(tier),
+                    Err(Missing::NoSpecDefault { tier }),
+                    "runtime must not invent a default"
+                ),
+                other => assert!(
+                    homed.base(other).unwrap().starts_with("/home/op"),
+                    "{other:?} should fall back under $HOME"
+                ),
+            }
+        }
+    }
+
     #[test]
     fn every_tier_names_a_distinct_variable_and_default() {
         for (i, a) in Tier::ALL.iter().enumerate() {
@@ -414,7 +535,13 @@ mod tests {
                 assert_ne!(a.token(), b.token());
             }
             assert!(a.env_var().starts_with("XDG_"));
-            assert!(!a.home_relative_default().starts_with('/'));
+            // A default, where one exists, must be HOME-relative — an
+            // absolute one would silently ignore $HOME. Runtime has none by
+            // design (the spec defines no fallback), which is why this is a
+            // conditional rather than an unwrap.
+            if let Some(d) = a.home_relative_default() {
+                assert!(!d.starts_with('/'), "{a:?} default is absolute");
+            }
         }
     }
 
